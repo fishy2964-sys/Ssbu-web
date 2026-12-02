@@ -726,7 +726,7 @@ What Phase 3 still needs, in the order it unblocks:
 `--dump` remains a refusal rather than a stub, and that is the honest state: the pipeline behind
 it is built and tested, and the input is the one thing I cannot obtain - the dump has to be read
 where it lives, on a machine with the ~60 GB of space, and the wasm build can run there too
-(`./web/build.sh --generated build --run`). `--generated` accepts either the build tree
+(`./web/build.sh --generated ssbu-recomp/build/work/gen_eh_o2 --run`). `--generated` accepts either the build tree
 (a directory per module, as `tools/recomp.py` writes it) or a single module's directory, and the
 port's lookup covers `main`, `subsdk0` and `sdk` through weak references, so a partial build links
 and runs what it has.

@@ -148,8 +148,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # build/ is the tree tools/recomp.py wrote from your dump on this machine. Nothing is fetched and nothing is
-      # uploaded: the recompiled game is derived from the game, and CONTRIBUTING.md keeps that out of the repository
-      # and off the runners we do not own.
+      # ssbu-recomp/build/work/gen_eh_o2 is the tree setup.py lifted from your dump on this machine. Nothing is
+      # fetched and nothing is uploaded: the recompiled game is derived from the game, and CONTRIBUTING.md keeps
+      # that out of the repository and off the runners we do not own. Nothing large crosses GitHub, either: the
+      # runner checks out ~44 MB of source and the dump never leaves this disk.
       - name: Generated C -> wasm -> run
-        run: ./web/build.sh --generated build --run
+        run: ./web/build.sh --generated ssbu-recomp/build/work/gen_eh_o2 --run

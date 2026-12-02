@@ -105,13 +105,19 @@ So the dump stays where you keep it, and the build runs there:
 
 ```sh
 git clone --depth 1 https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate && cd OpenSmash-Ultimate
-python scripts/setup.py --dump /path/to/your/dump      # ~60 GB, 16 GB RAM; the recompiled C
-./web/build.sh --generated build --run                 # that tree -> wasm, and run it
+python ssbu-recomp/scripts/setup.py --dump /path/to/your/dump   # ~60 GB, 16 GB RAM; the recompiled C
+./web/build.sh --generated ssbu-recomp/build/work/gen_eh_o2 --run
 ```
 
-`--generated` takes either the build tree (a directory per module: `build/main`, `build/subsdk0`,
-`build/sdk`, each with a `g_module.c`) or one module's directory, so a partial build works too.
-Paste the output here and I can fix what it reports; the compiler's errors are not game data.
+`setup.py` writes the lifted C to `<build>/work/gen_eh_o2` (`main`) and
+`<build>/work/gen_nro_eh_o2/<module>` (the script modules), where `<build>` is `ssbu-recomp/build`
+unless `build_location.txt` says otherwise. `--generated` takes one module's directory or a
+directory of modules, so either tree works, and a partial build links what is there: the module
+tables it does not get stay out (they are weak references).
+
+A real tree gets a good deal further than the fixture and then traps at the first OS call the
+runtime does not implement yet — the image loader and the kernel are the next phases, not a fault
+in the build. Paste what it prints and I can work from that; compiler errors are not game data.
 
 The guest layout it needs is in place (M1, §10). Your own dump is the only input this will ever
 take: nothing in this folder downloads, mirrors or looks for game files, and no game-derived file
