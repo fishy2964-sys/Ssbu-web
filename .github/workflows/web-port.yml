@@ -97,12 +97,9 @@ jobs:
       - name: Build what the page runs
         run: ./web/build.sh
 
-      - name: Serve it through a quick tunnel
+      - name: Start the tunnel
         run: |
           set -euo pipefail
-          minutes='${{ inputs.harness_minutes }}'
-          case "$minutes" in ''|*[!0-9]*) echo "harness_minutes must be a number, got '$minutes'" >&2; exit 1 ;; esac
-
           curl -fsSL -o cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
@@ -121,17 +118,24 @@ jobs:
             tail -40 tunnel.log >&2
             exit 1
           fi
+          # Keep the job alive in the step after this one: a step's log is only readable once the step
+          # ends, so a sleep here would hide the URL until the tunnel was already closing.
+          echo "$url" > tunnel-url.txt
           echo "::notice title=Harness preview::$url"
           {
             echo '### Harness preview'
             echo
             echo "$url"
             echo
-            echo "Open it, press **Run the check**, and the capability table below it describes that browser."
-            echo "The tunnel closes when this job ends (${minutes}m)."
+            echo 'Open it, press **Run the check**, and the capability table below it describes that browser.'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Keep the job (and the tunnel) alive for the requested time.
+      - name: Keep the tunnel open
+        run: |
+          set -euo pipefail
+          minutes='${{ inputs.harness_minutes }}'
+          case "$minutes" in ''|*[!0-9]*) echo "harness_minutes must be a number, got '$minutes'" >&2; exit 1 ;; esac
+          echo "$(cat tunnel-url.txt) stays up for ${minutes}m"
           sleep $((minutes * 60))
 
   self-hosted:
