@@ -34,7 +34,9 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A push should replace an older build of the same ref, but never kill a tunnel someone asked for:
+  # a manual run holds a public URL until it ends, and cancelling it takes the URL down.
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   wasm:
