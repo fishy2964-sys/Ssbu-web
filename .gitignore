@@ -1,0 +1,126 @@
+# User-supplied or game-derived inputs and generated builds
+/build/
+/dump/
+/data/
+/user/
+/keys/
+/firmware/
+/dist/
+/save/
+# Your own Miis (tools/miis.py)
+/miis/
+/save_backups/
+/cache/
+/screenshots/
+# Pictures the game saves (runtime/hle_album.c: the Vault's album)
+/album/
+/captures/
+/netplay_address.txt
+/netplay_id.txt
+/online_name.txt
+# The online lobby's game server: players' accounts and ratings (tools/ssbu_online_lobby.py --state)
+/tools/nex/state/
+# This PC's settings, written on the first start (docs/PLAYING.md)
+/config/
+/controllers.ini
+/display.ini
+/launcher.ini
+/online_direct.txt
+/online_protocol.txt
+# Crash, freeze and stop reports with their minidumps (docs/PLAYING.md)
+/reports/
+# Installed mods and the launcher's local mod index
+/mods/
+# Third-party packages as downloaded (SDL3 for controllers: docs/BUILDING.md)
+/deps/
+# The game version this folder was built from (tools/build_game.py); and what OpenSmash before
+# 13.0.5 only made: game version folders, the modules they shared, the version picked last
+/version.txt
+/v[0-9]*/
+/module_bases.txt
+/last_version.txt
+# Linux build outputs (tools/linux)
+/build-linux*/
+/dist-linux*/
+# macOS build outputs (tools/mac: build-mac/ in each game tree, with OpenSmash.app)
+/build-mac*/
+*.keys
+*.nca
+*.nsp
+*.xci
+*.nro
+*.nso
+*.npdm
+*.bfttf
+*.bin
+*.elf
+*.dxbc
+*.exe
+*.dll
+*.obj
+*.lib
+*.o
+*.a
+*.map
+*.pdb
+*.rsp
+*.zip
+*.7z
+*.log
+*.partial
+*.tmp
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+
+# The WebAssembly port (docs/WEB_PORT_PLAN.md). web/ holds the build system and the harness, which
+# are tracked; everything a build writes is not, because a full build is derived from the game and
+# the generated C is the game's code:
+/web/build/
+/web/dist/
+/web/src/generated/
+/web/*.wasm
+/web/*.wasm.map
+/web/*.mem
+
+# Local Python / editor / credential files
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+tools/modmanager/installed.json
+/OpenSmash.Launcher/bin/
+/OpenSmash.Launcher/obj/
+
+/tests/launcher_localization/bin/
+/tests/launcher_localization/obj/
+/tests/launcher_yuzu_ui/bin/
+/tests/launcher_yuzu_ui/obj/
+/tests/launcher_settings/bin/
+/tests/launcher_settings/obj/
+
+# OpenSmash.Core and its checks (dotnet)
+OpenSmash.Core/bin/
+OpenSmash.Core/obj/
+tests/core/bin/
+tests/core/obj/
+
+/OpenSmash.Avalonia/bin/
+/OpenSmash.Avalonia/obj/
+/OpenSmash-Launcher
+/OpenSmash.Avalonia.app/
+/OpenSmash.Avalonia.exe
+/tests/desktop/bin/
+/tests/desktop/obj/
+/tests/desktop-native/bin/
+/tests/desktop-native/obj/

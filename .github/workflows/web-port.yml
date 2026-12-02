@@ -1,0 +1,149 @@
+# The WebAssembly port (web/, runtime/web_layout.h, runtime/alias.*, runtime/web/), built and run on a free runner.
+# Everything here needs no game data, which is the point: web/build.sh builds the recompilation contract, the port's
+# pipeline with a stand-in module (web/src/fixture, in tools/lift.py's emitted shape) and the thread layer, and
+# tests/test_web_port.py runs all of it. The game's own generated C is not built here, and cannot be: it comes from
+# the dump, and CONTRIBUTING.md's rule is that nothing derived from the game enters this repository or a runner.
+#
+# Two manual jobs help with a build of your own on your own machine:
+#   - "harness preview": serves web/ through a cloudflared quick tunnel for N minutes, so a phone or another machine
+#     can open the harness page (the contract check and the browser's capability table). It is up only while the job
+#     runs; the URL is in the log and the job's summary. No game code is served, because none is built.
+#   - "self-hosted build": runs ./web/build.sh --generated build on a self-hosted runner - the machine that already
+#     has your dump and the recompiled C it produced. Nothing is downloaded, nothing is uploaded; the output stays
+#     on that machine, and only the log comes back.
+name: Web port
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      harness_minutes:
+        description: 'Serve the harness page through a cloudflared tunnel for this many minutes (0 = no tunnel)'
+        required: false
+        default: '0'
+      build_on_self_hosted:
+        description: 'Run the generated-C build on a self-hosted runner that has your dump output'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wasm:
+    name: wasm (contract, port pipeline, threads)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: The recompilation contract, in wasm32
+        run: ./web/build.sh --run
+
+      - name: The port's pipeline, with a stand-in generated module
+        run: ./web/build.sh --generated web/src/fixture --run
+
+      - name: Threads, atomics, events and fibres
+        run: ./web/build.sh --threads --run
+
+      - name: The tests behind them
+        run: python3 -m unittest tests.test_web_port -v
+
+      - name: Modules
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-modules
+          path: |
+            web/build/*.wasm
+            web/build/*.js
+            web/build/build.json
+          if-no-files-found: error
+
+  harness:
+    name: harness preview (cloudflared)
+    if: github.event_name == 'workflow_dispatch' && inputs.harness_minutes != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build what the page runs
+        run: ./web/build.sh
+
+      - name: Serve it through a quick tunnel
+        run: |
+          set -euo pipefail
+          minutes='${{ inputs.harness_minutes }}'
+          case "$minutes" in ''|*[!0-9]*) echo "harness_minutes must be a number, got '$minutes'" >&2; exit 1 ;; esac
+
+          curl -fsSL -o cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+
+          python3 web/serve.py --port 8000 &
+          ./cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > tunnel.log 2>&1 &
+
+          url=''
+          for _ in $(seq 1 90); do
+            url=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
+            [ -n "$url" ] && break
+            sleep 2
+          done
+          if [ -z "$url" ]; then
+            echo 'no tunnel URL appeared; cloudflared said:' >&2
+            tail -40 tunnel.log >&2
+            exit 1
+          fi
+          echo "::notice title=Harness preview::$url"
+          {
+            echo '### Harness preview'
+            echo
+            echo "$url"
+            echo
+            echo "Open it, press **Run the check**, and the capability table below it describes that browser."
+            echo "The tunnel closes when this job ends (${minutes}m)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Keep the job (and the tunnel) alive for the requested time.
+          sleep $((minutes * 60))
+
+  self-hosted:
+    name: generated C on a self-hosted runner
+    if: github.event_name == 'workflow_dispatch' && inputs.build_on_self_hosted
+    runs-on: [self-hosted]
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@v4
+
+      # build/ is the tree tools/recomp.py wrote from your dump on this machine. Nothing is fetched and nothing is
+      # uploaded: the recompiled game is derived from the game, and CONTRIBUTING.md keeps that out of the repository
+      # and off the runners we do not own.
+      - name: Generated C -> wasm -> run
+        run: ./web/build.sh --generated build --run

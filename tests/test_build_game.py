@@ -1,0 +1,927 @@
+from pathlib import Path
+import io
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_reference')
+sys.path.insert(0, str(ROOT / 'tests'))
+import test_arc_table as arc_table  # noqa: E402  (made-up data.arc's)
+pick_program, jobs_for_ram, romfs_cfg_ok = BUILD['pick_program'], BUILD['jobs_for_ram'], BUILD['romfs_cfg_ok']
+Failed = BUILD['Failed']
+FONT_FILES = BUILD['FONT_FILES']
+PROGRAM, META, CONTROL = 0, 1, 2
+BASE, UPDATE = 0x01006A800016E000, 0x01006A800016E800
+MAIN_13 = '21450C647B8C5940ED5B68218EA128FD3C5D597D'   # (13.0.5's main module; 11.0.0's below)
+MAIN_11 = '4A3F8ED7DCCE3AD4541A3A2F7622B5B57FC8A55C'
+
+
+def write_main(path, build_id):
+    """A stand-in for dump/exefs/main: just the NSO header the build id is read from."""
+    head = bytearray(0x100)
+    head[:4] = b'NSO0'
+    head[0x40:0x40 + len(build_id) // 2] = bytes.fromhex(build_id)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_bytes(head)
+
+
+class PickProgramTests(unittest.TestCase):
+    def test_the_one_program(self):
+        ncas = [('meta.cnmt.nca', META, BASE), ('program.nca', PROGRAM, BASE), ('control.nca', CONTROL, BASE)]
+        self.assertEqual(pick_program(ncas), 'program.nca')
+
+    def test_of_two_the_update(self):
+        ncas = [('base.nca', PROGRAM, BASE), ('update.nca', PROGRAM, UPDATE), ('control.nca', CONTROL, UPDATE)]
+        self.assertEqual(pick_program(ncas), 'update.nca')
+
+    def test_no_program(self):
+        with self.assertRaises(Failed):
+            pick_program([('meta.cnmt.nca', META, BASE), ('control.nca', CONTROL, BASE)])
+        with self.assertRaises(Failed):
+            pick_program([])
+
+    def test_ambiguous(self):
+        with self.assertRaises(Failed):
+            pick_program([('a.nca', PROGRAM, BASE), ('b.nca', PROGRAM, BASE)])
+        with self.assertRaises(Failed):
+            pick_program([('a.nca', PROGRAM, UPDATE), ('b.nca', PROGRAM, UPDATE)])
+
+
+class GameSourceTests(unittest.TestCase):
+    def test_same_game(self):
+        same_game, describe = BUILD['same_game'], BUILD['describe_identity']
+        identity = BUILD['game_identity']
+        update = {'app': '01006A800016E000', 'kind': 'update', 'version': 2031616}
+        base = {'app': '01006A800016E000', 'kind': 'base', 'version': 0}
+        self.assertEqual(identity(update), '01006A800016E000 update 2031616')
+        self.assertEqual(identity(dict(base, version=None)), '01006A800016E000 base -')
+        self.assertTrue(same_game(identity(update), identity(update)))
+        self.assertFalse(same_game(identity(base), identity(update)))              # 11.0.0 folder, 13.0.5 files
+        self.assertFalse(same_game(identity(update), identity(dict(update, version=1966080))))
+        self.assertTrue(same_game(identity(base), identity(dict(base, version=None))))   # unknown: not held against it
+        self.assertEqual(describe(identity(update)), "the game's update (title version v31)")
+        self.assertEqual(describe(identity(update), '13.0.5'), "13.0.5 (the game's update)")
+        self.assertEqual(describe('01006A800016E000 base -'), 'the game')
+
+
+class BuildStepsTests(unittest.TestCase):
+    """build() from the folders to the fighters, with what reads game files stubbed: which tools it
+    runs, and with what."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='build-steps-test-')
+        self.addCleanup(self.temp.cleanup)
+        top = Path(self.temp.name)
+        self.game, keys, firmware = top / 'game', top / 'keys', top / 'firmware'
+        for d in (self.game, keys, firmware):
+            d.mkdir()
+        dump = top / 'port' / 'dump'
+        exefs = dump / 'exefs'
+        exefs.mkdir(parents=True)
+        (dump / 'modules').mkdir()
+        for n in ('main.npdm', 'rtld', 'sdk', 'subsdk0'):   # (the program is copied out already: 13.0.5's)
+            (exefs / n).write_bytes(b'')
+        write_main(exefs / 'main', MAIN_13)
+        self.top, self.exefs = top, exefs
+        self.program = {'path': str(self.game / 'update.nsp'), 'name': 'prog.nca', 'container': 'update.nsp',
+                        'app': '01006A800016E000', 'kind': 'update', 'version': 2031616, 'title_id': '01006A800016E000'}
+        self.contents = [self.program]
+        self.calls = []
+        self.logged = []
+        # (the module's own globals, which build() reads: run_path returns a copy of them)
+        self.ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_steps')['build'].__globals__
+        self.check_game_data = self.ns['check_game_data']
+        self.cfg = dump / 'modules' / 'romfs.cfg'
+        folders = {'game': str(self.game), 'keys': str(keys), 'firmware': str(firmware)}
+        self.ns.update(
+            ROOT=str(top / 'port'), DUMP=str(dump), EXEFS=str(exefs), FONTS=str(dump / 'fonts'), MODULES=str(dump / 'modules'),
+            SAVED=str(dump / 'build_folders.txt'), SOURCE=str(dump / 'game_source.txt'), EXE=str(top / 'port' / 'build' / 'ssbu.exe'),
+            log=lambda msg='': self.logged.append(msg), check_tools=lambda: None, install_packages=lambda: None,
+            ask_folder=lambda key, given, saved: folders[key],
+            find_program=lambda game, keys: (self.program['path'], BASE, self.program, {'contents': self.contents}),
+            romfs_cfg_ok=lambda cfg: True, missing_fonts=lambda folder: [], check_same_game=lambda rec: None,
+            check_game_data=lambda cfg, game: None,
+            run=lambda args, failure: self.calls.append([str(a) for a in args]))
+        self.args = types.SimpleNamespace(game=str(self.game), keys=str(keys), firmware=str(firmware), jobs=None,
+                                          prepare_only=True)
+
+    def aoc_call(self):
+        calls = [c for c in self.calls if 'aoc-cfg' in c]
+        return calls[0] if calls else None
+
+    def test_dlc_next_to_the_game(self):
+        # an emulator's folder, or loose DLC .nsp files: no dlc folder (this raised KeyError: 1)
+        self.contents.append({'kind': 'dlc', 'app': '01006A800016E000'})
+        self.ns['build'](self.args)
+        call = self.aoc_call()
+        self.assertEqual(call[call.index('aoc-cfg') + 1], str(self.game))
+        self.assertEqual(call[call.index('--app') + 1], '01006A800016E000')
+        self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))   # and on to the fighters
+
+    def test_compiler_downloaded_while_the_game_files_are_prepared(self):
+        # no compiler: step 1 hands back the download, started once the packages are in (step 2),
+        # running through the game-file steps, waited for at step 9 (also with --prepare-only)
+        download = types.SimpleNamespace(start=lambda: self.calls.append(['compiler start']),
+                                         finish=lambda: self.calls.append(['compiler finish']))
+        self.ns.update(check_tools=lambda: download, install_packages=lambda: self.calls.append(['packages']))
+        self.ns['build'](self.args)
+        order = [' '.join(c) for c in self.calls]
+        start, finish = order.index('compiler start'), order.index('compiler finish')
+        self.assertEqual(order.index('packages'), start - 1)
+        self.assertTrue(any('arc.py' in c for c in order[start + 1:finish]))   # the fighters (step 8) in between
+        self.assertEqual(finish, len(order) - 1)
+
+    def test_dlc_folder(self):
+        (self.game / 'dlc').mkdir()
+        self.ns['build'](self.args)
+        call = self.aoc_call()
+        self.assertEqual(call[call.index('aoc-cfg') + 1], str(self.game / 'dlc'))
+
+    def test_dlc_added_after_the_first_build(self):
+        # aoc.cfg made before; DLC added to the game folder since: with the game folder named, it is read again
+        aoc = self.top / 'port' / 'dump' / 'modules' / 'aoc.cfg'
+        aoc.write_text('# earlier DLC\n')
+        (self.game / 'dlc').mkdir()
+        self.ns['build'](self.args)
+        call = self.aoc_call()
+        self.assertEqual(call[call.index('aoc-cfg') + 1], str(self.game / 'dlc'))
+        # no game folder named: as before, already done
+        self.calls.clear()
+        self.args.game = None
+        self.ns['build'](self.args)
+        self.assertIsNone(self.aoc_call())
+
+    def test_hand_made_aoc_cfg_stays(self):
+        # an aoc.cfg made by hand from another folder, and a game folder without DLC: it is kept
+        aoc = self.top / 'port' / 'dump' / 'modules' / 'aoc.cfg'
+        aoc.write_text('# by hand\n')
+        self.ns['build'](self.args)
+        self.assertIsNone(self.aoc_call())
+        self.assertEqual(aoc.read_text(), '# by hand\n')
+        self.assertFalse((self.top / 'port' / 'dump' / 'modules' / 'aoc.none').exists())
+
+    def test_no_dlc(self):
+        self.contents.append({'kind': 'dlc', 'app': '0100000000010000'})   # another game's
+        self.ns['build'](self.args)
+        self.assertIsNone(self.aoc_call())
+        self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))
+
+    def game_data(self, parts):
+        """romfs.cfg (step 6's, done) reading a RomFS that holds this data.arc (tests/test_arc_table.py)."""
+        image = Path(self.temp.name) / 'romfs.bin'
+        image.write_bytes(arc_table.romfs(arc_table.flat(parts)))
+        self.cfg.write_text(f'{image}\n0\n')
+        self.ns['check_game_data'] = self.check_game_data
+
+    def test_an_early_release_stops_at_step_6(self):
+        self.game_data(arc_table.EARLY[('uncompressed', 'v1')])
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.ns['build'](self.args)
+        text = str(e.exception)
+        self.assertIn("OpenSmash needs version 13.0.5 of the game, and the game data connected in step 6 is an early "
+                      "release's", text)
+        self.assertIn(f"Put the game's 13.0.5 update (an .nsp file) in {self.game}, next to the game.", text)
+        self.assertNotIn('romfs.bin', text)
+        steps = [m.strip() for m in self.logged if m.lstrip().startswith('[')]
+        self.assertTrue(steps[-1].startswith('[6/9]'), steps[-1])
+        self.assertEqual(self.calls, [])   # (no DLC, no fighters)
+
+    def test_another_version_stops_at_step_6(self):
+        parts = arc_table.readable_arc(version=0x0B0000)   # (11.0.0's data.arc)
+        self.game_data(parts)
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.ns['build'](self.args)
+        self.assertIn('the game data connected in step 6 is version 11.0.0', str(e.exception))
+        self.assertEqual(self.calls, [])
+
+    def test_13_0_5_goes_on(self):
+        self.game_data(arc_table.readable_arc())
+        self.ns['write_version'] = lambda: None
+        self.ns['build'](self.args)
+        self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))
+        self.assertIn('  game data version 13.0.5', self.logged)
+
+    def test_unreadable_game_data(self):
+        self.game_data({0: bytes(0x38)})   # (no data.arc as the game's begins)
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.ns['build'](self.args)
+        self.assertIn('damaged or incomplete', str(e.exception))
+
+    def test_told_by_the_scan_before_decrypting(self):
+        self.ns['romfs_cfg_ok'] = lambda cfg: False   # (step 6 to do)
+        self.program.update(kind='base', romfs='encrypted', data_version='', display_version='1.0.0')
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.ns['build'](self.args)
+        self.assertIn('this is the game at 1.0.0 without its 13.0.5 update', str(e.exception))
+        self.assertFalse(any('decrypt' in c for c in self.calls))
+
+    # ---- the program's version (step 4), and a folder set up from another version before
+
+    def extracted(self, build_id):
+        """extract_exefs, as if it copied out a program whose main module has this build id."""
+        def extract(rec, keys):
+            self.exefs.mkdir(parents=True, exist_ok=True)
+            for n in ('main.npdm', 'rtld', 'sdk', 'subsdk0'):
+                (self.exefs / n).write_bytes(b'')
+            write_main(self.exefs / 'main', build_id)
+            (self.top / 'port' / 'dump' / 'game_source.txt').write_text('01006A800016E000 base 0\n\t\t\n')
+            self.calls.append(['extract'])
+        return extract
+
+    def old_folder(self):
+        """This folder as one set up from 11.0.0 left it: what the game files made, and the player's own."""
+        port = self.top / 'port'
+        write_main(self.exefs / 'main', MAIN_11)
+        files = {'dump/modules/romfs.cfg': 'x', 'dump/modules/aoc.cfg': 'x', 'dump/modules/main.reloc.bin': 'x',
+                 'dump/modules/romfs_patch.bin': 'x', 'dump/modules/update-01006a800016e000.nca': 'x',
+                 'dump/modules/base-01006a800016e000.nca': 'base', 'dump/nro/bases.txt': 'x', 'dump/game_source.txt': 'x',
+                 'version.txt': '11.0.0\n', 'module_bases.txt': 'x', 'build/ssbu.exe': 'x', 'build/main/g0000.c': 'c',
+                 'save/user/save_data/system_data.bin': 'save', 'dump/fonts/a.bfttf': 'font',
+                 'dump/shadercache/v1_ps_a.dxbc': 'shader', 'display.ini': 'mine', 'v13.0.5/save/x.bin': 'tree save'}
+        for name, text in files.items():
+            (port / name).parent.mkdir(parents=True, exist_ok=True)
+            (port / name).write_text(text)
+        return port
+
+    def test_a_fresh_program_of_another_version_is_refused(self):
+        for n in os.listdir(self.exefs):
+            os.remove(self.exefs / n)
+        self.ns['extract_exefs'] = self.extracted(MAIN_11)
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.ns['build'](self.args)
+        text = str(e.exception)
+        self.assertIn('OpenSmash needs version 13.0.5 of the game, and the program in prog.nca in update.nsp is '
+                      'version 11.0.0', text)
+        self.assertFalse(self.exefs.exists())   # (the folder is not left set up from it)
+        self.assertFalse((self.top / 'port' / 'dump' / 'game_source.txt').exists())
+
+    def test_a_fresh_program_of_13_0_5_goes_on(self):
+        for n in os.listdir(self.exefs):
+            os.remove(self.exefs / n)
+        self.ns['extract_exefs'] = self.extracted(MAIN_13)
+        self.ns['build'](self.args)
+        self.assertEqual(self.calls[0], ['extract'])
+        self.assertTrue(any(m.startswith('  game version 13.0.5 (main module 21450C647B8C5940)') for m in self.logged))
+
+    def test_an_old_folder_is_set_up_again(self):
+        port = self.old_folder()
+        self.assertFalse(self.ns['prepared']())
+        self.ns['extract_exefs'] = self.extracted(MAIN_13)
+        self.ns['write_romfs_cfg'] = lambda game, keys, the_program: self.calls.append(['romfs'])
+        self.args.game = None   # (not named: asked, as the folders' answers are there)
+        self.ns['build'](self.args)
+        shown = '\n'.join(self.logged)
+        self.assertIn('This folder was set up from version 11.0.0 of the game. OpenSmash needs 13.0.5 now: setting it '
+                      f'up again from {self.game}. Your save, settings and prepared shaders stay.', shown)
+        self.assertIn(f"v13.0.5{os.sep} is not used any more", shown)
+        self.assertEqual([c[0] for c in self.calls[:2]], ['extract', 'romfs'])
+        for gone in ('dump/modules/romfs.cfg', 'dump/modules/aoc.cfg', 'dump/modules/main.reloc.bin',
+                     'dump/modules/romfs_patch.bin', 'dump/modules/update-01006a800016e000.nca', 'dump/nro',
+                     'version.txt', 'module_bases.txt', 'build/ssbu.exe'):
+            self.assertFalse((port / gone).exists(), gone)
+        for kept in ('dump/modules/base-01006a800016e000.nca', 'build/main/g0000.c', 'save/user/save_data/system_data.bin',
+                     'dump/fonts/a.bfttf', 'dump/shadercache/v1_ps_a.dxbc', 'display.ini', 'v13.0.5/save/x.bin'):
+            self.assertTrue((port / kept).exists(), kept)
+
+    def test_an_old_folder_is_left_as_it_is_while_the_game_runs(self):
+        port = self.old_folder()
+        before = sorted(str(p) for p in port.rglob('*'))
+        self.ns['in_use'] = lambda path: True
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.ns['build'](self.args)
+        self.assertIn('close it, then run this again', str(e.exception))
+        self.assertEqual(sorted(str(p) for p in port.rglob('*')), before)
+
+    def test_an_old_folder_with_unlabelled_files_is_checked_first(self):
+        """Renamed files (no metadata): the program is copied out on the side and looked at before
+        anything is cleared."""
+        port = self.old_folder()
+        self.program.update(version=None)
+        probe = self.top / 'port' / 'dump' / 'exefs.probe'
+        for build_id, refused in (('1234567890ABCDEF1234567890ABCDEF12345678', True), (MAIN_13, False)):
+            def run(args, failure, build_id=build_id):
+                self.calls.append([str(a) for a in args])
+                if 'exefs.probe' in ' '.join(map(str, args)):
+                    write_main(probe / 'main', build_id)
+            self.ns['run'] = run
+            self.ns['extract_exefs'] = self.extracted(MAIN_13)
+            self.ns['write_romfs_cfg'] = lambda game, keys, the_program: None
+            before = sorted(str(p) for p in port.rglob('*'))
+            if refused:
+                with self.assertRaises(self.ns['Failed']) as e:
+                    self.ns['build'](self.args)
+                self.assertIn('the program in prog.nca in update.nsp is another version', str(e.exception))
+                self.assertEqual(sorted(str(p) for p in port.rglob('*')), before)   # (nothing cleared)
+            else:
+                self.ns['build'](self.args)
+                self.assertFalse((port / 'dump' / 'modules' / 'romfs_patch.bin').exists())   # (set up again)
+            self.assertFalse(probe.exists())
+
+    def test_a_program_labelled_13_0_5_that_is_not(self):
+        for n in os.listdir(self.exefs):
+            os.remove(self.exefs / n)
+        self.ns['extract_exefs'] = self.extracted('1234567890ABCDEF1234567890ABCDEF12345678')
+        with self.assertRaises(self.ns['Failed']) as e:   # (the metadata says v31; the program isn't 13.0.5's)
+            self.ns['build'](self.args)
+        self.assertIn('the program in prog.nca in update.nsp is another version', str(e.exception))
+
+    def test_an_old_folder_without_13_0_5_is_left_as_it_is(self):
+        port = self.old_folder()
+        self.program.update(kind='base', version=0, data_version='11.0.0', romfs='plain')
+        before = sorted(str(p) for p in port.rglob('*'))
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.ns['build'](self.args)
+        self.assertIn('This OpenSmash folder was set up from version 11.0.0 of the game. OpenSmash needs version '
+                      '13.0.5, and this is the game at 11.0.0 without its 13.0.5 update: put that update (.nsp) in '
+                      'this folder.', str(e.exception))
+        self.assertEqual(sorted(str(p) for p in port.rglob('*')), before)   # (nothing cleared)
+        self.assertEqual(self.calls, [])
+
+    # ---- the fonts (step 5): the firmware's, the game folder's, or without a firmware the open ones
+
+    def fonts_for_real(self, open_fonts=FONT_FILES):
+        """The font step as it is (missing_fonts not stood in for), with made-up open fonts in the
+        port's third_party/fonts_open and extract_fonts standing in for reading the firmware."""
+        self.ns['missing_fonts'] = BUILD['missing_fonts']
+        self.open_dir = self.top / 'port' / 'third_party' / 'fonts_open'
+        self.open_dir.mkdir(parents=True)
+        for n in open_fonts:
+            (self.open_dir / n.replace('.bfttf', '.ttf')).write_bytes(b'open-font-fixture')
+        self.ns['OPEN_FONTS'] = str(self.open_dir)
+        self.fonts, self.marker = self.top / 'port' / 'dump' / 'fonts', self.top / 'port' / 'dump' / 'fonts.none'
+        self.extracted_from = []
+
+        def extract(firmware, keys, fonts=FONT_FILES):
+            self.extracted_from.append(firmware)
+            self.fonts.mkdir(parents=True, exist_ok=True)
+            for n in fonts:
+                (self.fonts / n).write_bytes(b'firmware-font-fixture')
+        self.ns['extract_fonts'] = extract
+        self.asked = []
+        folders = {'game': str(self.game), 'keys': str(self.top / 'keys'), 'firmware': str(self.top / 'firmware')}
+        self.ns['ask_folder'] = lambda key, given, saved: self.asked.append(key) or folders[key]
+        return folders
+
+    def test_no_firmware_the_open_fonts(self):
+        # --no-firmware: the firmware is not asked for, nothing goes into dump/fonts, and the log says what it means
+        self.fonts_for_real()
+        self.args.firmware = ''
+        self.ns['build'](self.args)
+        self.assertEqual(self.asked, ['game', 'keys'])
+        self.assertEqual(self.extracted_from, [])
+        self.assertFalse(self.fonts.exists())
+        self.assertTrue(self.marker.is_file())
+        shown = '\n'.join(self.logged)
+        self.assertIn(f"  no firmware: the game uses the open fonts of third_party{os.sep}fonts_open in place of your console's", shown)
+        self.assertIn("Chinese, Japanese and Korean text and most symbols are missing; the button icons come from yuzu's icon "
+                      "font. Fights are not affected.", shown)
+        self.assertIn("For your console's own fonts, give your firmware's folder", shown)
+        self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))   # (and on to the fighters)
+        self.assertTrue(self.ns['fonts_done']())
+        # the next run asks for no firmware, and says so
+        self.args.firmware = None
+        self.logged.clear()
+        self.asked.clear()
+        self.ns['build'](self.args)
+        self.assertEqual(self.asked, ['game', 'keys'])
+        self.assertIn('  already done: no firmware, so the game uses the open fonts of third_party' + os.sep + 'fonts_open',
+                      self.logged)
+        self.assertFalse(self.fonts.exists())
+
+    def test_no_firmware_answered(self):
+        # asked, and none given (Enter on [none]): the open fonts; only the game needed the keys
+        self.fonts_for_real()
+        self.args.firmware = None
+        self.ns['ask_folder'] = lambda key, given, saved: self.asked.append(key) or (None if key == 'firmware' else str(self.top))
+        self.ns['build'](self.args)
+        self.assertEqual(self.asked, ['game', 'keys', 'firmware'])
+        self.assertEqual(self.extracted_from, [])
+        self.assertTrue(self.marker.is_file())
+        self.assertFalse(self.fonts.exists())
+
+    def test_no_game_and_no_firmware_no_keys(self):
+        # the game files read already, the fonts not: without a firmware the keys are not needed either
+        self.fonts_for_real()
+        self.args.game = None
+        (self.top / 'port' / 'dump' / 'modules' / 'aoc.none').write_text('')
+        self.ns['ask_folder'] = lambda key, given, saved: self.asked.append(key) or None
+        self.ns['build'](self.args)
+        self.assertEqual(self.asked, ['firmware'])
+        self.assertIn('  none needed: the steps that read them are done', self.logged)
+        self.assertTrue(self.marker.is_file())
+
+    def test_firmware_fonts_as_before(self):
+        folders = self.fonts_for_real()
+        self.ns['build'](self.args)
+        self.assertEqual(self.asked, ['game', 'keys', 'firmware'])
+        self.assertEqual(self.extracted_from, [folders['firmware']])
+        self.assertEqual(sorted(os.listdir(self.fonts)), sorted(FONT_FILES))
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(any('open fonts' in m for m in self.logged))
+
+    def test_firmware_given_after_the_open_fonts(self):
+        # set up without one first; --firmware later takes the firmware's fonts, and the open ones are not used
+        folders = self.fonts_for_real()
+        self.marker.write_text('no firmware\n')
+        self.args.firmware = folders['firmware']
+        self.ns['build'](self.args)
+        self.assertEqual(self.extracted_from, [folders['firmware']])
+        self.assertEqual(sorted(os.listdir(self.fonts)), sorted(FONT_FILES))
+        self.assertFalse(self.marker.exists())
+
+    def test_firmware_without_the_fonts_falls_back(self):
+        # a firmware folder whose fonts can't be read (most often newer than the keys) no longer stops the
+        # build: a warning says why, the open fonts stand in, and a later run with the firmware tries again
+        folders = self.fonts_for_real()
+        self.ns['extract_fonts'] = lambda firmware, keys: self.extracted_from.append(firmware)
+        self.ns['build'](self.args)
+        shown = '\n'.join(self.logged)
+        self.assertIn(f"WARNING: these fonts were not in {folders['firmware']}: nintendo_udsg-r_std_003.bfttf", shown)
+        self.assertIn('Most often the firmware is newer than your keys', shown)
+        self.assertIn("no firmware: the game uses the open fonts of third_party", shown)
+        self.assertTrue(self.marker.is_file())
+        self.assertTrue(self.ns['fonts_done']())
+        self.assertTrue(any('arc.py' in ' '.join(c) for c in self.calls))   # (and on to the fighters)
+        # the keys fixed, the firmware given again: its fonts, and the open ones no longer
+        self.ns['extract_fonts'] = lambda firmware, keys, fonts=FONT_FILES: (
+            self.fonts.mkdir(parents=True, exist_ok=True), [(self.fonts / n).write_bytes(b'f') for n in fonts])
+        self.args.firmware = folders['firmware']
+        self.ns['build'](self.args)
+        self.assertEqual(sorted(os.listdir(self.fonts)), sorted(FONT_FILES))
+        self.assertFalse(self.marker.exists())
+
+    def test_game_folder_fonts_as_before(self):
+        self.fonts_for_real()
+        (self.game / 'fonts').mkdir()
+        for n in FONT_FILES:
+            (self.game / 'fonts' / n).write_bytes(b'game-folder-font')
+        self.marker.write_text('no firmware\n')   # (even after the open fonts: the game folder's come first)
+        self.ns['build'](self.args)
+        self.assertEqual(self.asked, ['game', 'keys'])
+        self.assertEqual((self.fonts / FONT_FILES[0]).read_bytes(), b'game-folder-font')
+        self.assertFalse(self.marker.exists())
+
+    def test_no_firmware_and_no_open_fonts_stops(self):
+        self.fonts_for_real(open_fonts=FONT_FILES[:-1])
+        self.args.firmware = ''
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.ns['build'](self.args)
+        self.assertIn('the game uses the open fonts of third_party' + os.sep + 'fonts_open, and these of them are not there: '
+                      'nintendo_ext_003.ttf', str(e.exception))
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.calls, [])   # (no game data step, no fighters)
+
+    def test_prepared_without_firmware(self):
+        # the installers ask for the game files again unless this says the steps are done
+        self.fonts_for_real()
+        (self.top / 'port' / 'dump' / 'modules' / 'aoc.none').write_text('')
+        self.assertFalse(self.ns['prepared']())
+        self.marker.write_text('no firmware\n')
+        self.assertTrue(self.ns['prepared']())
+
+    def test_romfs_bin_on_windows_without_fonts(self):
+        # Configure-Game-Data.ps1 is given the fonts only when there are some: without, it sets up the data alone
+        self.fonts_for_real()
+        self.ns.update(LINUX=False, MACOS=False)
+        (self.game / 'romfs.bin').write_bytes(b'romfs')
+        self.ns['write_romfs_cfg'](str(self.game), None, None)
+        self.assertNotIn('-FontsDirectory', self.calls[-1])
+        self.assertIn('Configure-Game-Data.ps1', ' '.join(self.calls[-1]))
+        self.fonts.mkdir()
+        for n in FONT_FILES:
+            (self.fonts / n).write_bytes(b'firmware-font-fixture')
+        self.ns['write_romfs_cfg'](str(self.game), None, None)
+        self.assertEqual(self.calls[-1][self.calls[-1].index('-FontsDirectory') + 1], str(self.fonts))
+
+
+class FirmwareQuestionTests(unittest.TestCase):
+    """Step 3's firmware question: optional, "none" for none."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='firmware-question-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.top = Path(self.temp.name)
+        self.ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_firmware')['build'].__globals__
+        self.ns.update(SAVED=str(self.top / 'build_folders.txt'), log=lambda msg='': None)
+        self.ns['can_ask'] = lambda: True   # (a terminal: these tests type the answers)
+        self.firmware = self.top / 'My Firmware'
+        self.firmware.mkdir()
+        (self.firmware / 'a.nca').write_bytes(b'')
+
+    def answer(self, typed, saved=None, given=None):
+        saved = dict(saved or {}, hinted=True)
+        answers = iter(typed)
+
+        def typing(prompt):
+            self.prompts.append(prompt)
+            text = next(answers)
+            if text is EOFError:
+                raise EOFError
+            return text
+        self.prompts = []
+        with mock.patch('builtins.input', typing):
+            return self.ns['ask_folder']('firmware', given, saved)
+
+    def test_optional(self):
+        self.assertIsNone(self.answer(['']))   # (Enter: the default, none)
+        self.assertIn('optional', self.prompts[0])
+        self.assertTrue(self.prompts[0].endswith('[none]: '))
+        self.assertIsNone(self.answer([EOFError]))   # (nobody to answer)
+        self.assertIsNone(self.answer(['None']))
+        self.assertFalse((self.top / 'build_folders.txt').exists())   # (nothing to remember)
+        self.assertEqual(self.answer([str(self.firmware)]), str(self.firmware))
+        self.assertIn('firmware=' + str(self.firmware), (self.top / 'build_folders.txt').read_text())
+        # last time's folder is the default; none is still an answer
+        self.assertEqual(self.answer([''], saved={'firmware': str(self.firmware)}), str(self.firmware))
+        self.assertIsNone(self.answer(['none'], saved={'firmware': str(self.firmware)}))
+
+    def test_a_folder_without_nca_files(self):
+        empty = self.top / 'empty'
+        empty.mkdir()
+        self.assertEqual(self.answer([str(empty), str(self.firmware)]), str(self.firmware))   # (asked again)
+        with self.assertRaises(self.ns['Failed']):   # (given: stops)
+            self.answer([], given=str(empty))
+
+    def test_no_firmware_argument(self):
+        # (build() tells "not given" (None, asked) from --no-firmware ("") and a folder)
+        given = []
+        self.ns['build'] = given.append
+        for argv, firmware in (([], None), (['--no-firmware'], ''), (['--firmware', 'F'], 'F')):
+            with mock.patch.object(sys, 'argv', ['build_game.py', *argv]):
+                self.assertEqual(self.ns['main'](), 0)
+            self.assertEqual(given[-1].firmware, firmware)
+
+
+class UnattendedFolderTests(unittest.TestCase):
+    """Nobody to answer (the launcher's build, --no-input, no terminal): never input(), which waited forever at
+    "Press Enter to keep the folder in [brackets]"; last time's folders are used, and one missing stops the build."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='unattended-folder-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.top = Path(self.temp.name)
+        self.ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_unattended')['build'].__globals__
+        self.ns.update(SAVED=str(self.top / 'build_folders.txt'), log=lambda msg='': None)
+        self.game = self.top / 'My Dump'
+        self.game.mkdir()
+
+    def ask(self, key, saved, given=None):
+        def never(prompt=''):
+            raise AssertionError('input() called with nobody to answer: ' + prompt)
+        with mock.patch('builtins.input', never):
+            return self.ns['ask_folder'](key, given, dict(saved))
+
+    def test_no_input_flag(self):
+        self.ns['NO_INPUT'] = True
+        self.assertFalse(self.ns['can_ask']())
+        self.assertEqual(self.ask('game', {'game': str(self.game)}), str(self.game))   # (last time's folder)
+        with self.assertRaises(self.ns['Failed']) as stop:   # (none saved: stops, naming the folder and the way out)
+            self.ask('keys', {})
+        self.assertIn('Folder with your keys', str(stop.exception))
+        self.assertIn('--keys', str(stop.exception))
+        self.assertIsNone(self.ask('firmware', {}))   # (optional: none, the open fonts)
+        self.ns['FOLDERS'] = dict(self.ns['FOLDERS'], game=(self.ns['FOLDERS']['game'][0], str(self.game), self.ns['FOLDERS']['game'][2]))
+        self.assertEqual(self.ask('game', {}), str(self.game))   # (nothing saved, the default is a folder: as Enter takes it)
+        self.assertEqual(self.ask('game', {}, given=str(self.game)), str(self.game))   # (a folder given still works)
+        gone = str(self.top / 'gone')
+        with self.assertRaises(self.ns['Failed']) as stop:   # (last time's folder is not there any more)
+            self.ask('game', {'game': gone})
+        self.assertIn('Nobody can answer here', str(stop.exception))
+
+    def test_no_terminal(self):
+        # (no --no-input, but stdin is not a terminal (a pipe, as the launcher's), or there is none at all)
+        for stdin in (None, io.StringIO('')):
+            with mock.patch.object(sys, 'stdin', stdin):
+                self.assertFalse(self.ns['can_ask']())
+                with self.assertRaises(self.ns['Failed']):
+                    self.ask('game', {})
+
+    def test_flag_parsed_and_passed_by_the_launcher_build(self):
+        given = []
+        self.ns['build'] = given.append
+        with mock.patch.object(sys, 'argv', ['build_game.py', '--no-input']):
+            self.assertEqual(self.ns['main'](), 0)
+        self.assertTrue(self.ns['NO_INPUT'])
+        script = (ROOT / 'tools/rebuild-all.ps1').read_text(encoding='utf-8')
+        self.assertIn('"--no-input"', script)
+        launcher = (ROOT / 'OpenSmash.Launcher/LauncherForm.cs').read_text(encoding='utf-8')
+        start = launcher.index('void StartMaintenanceBuild()')
+        self.assertIn('RedirectStandardInput = true', launcher[start:start + 3000])
+
+
+class CompilerDownloadTests(unittest.TestCase):
+    """Step 1 with no working compiler (Windows): the build gets one without Visual Studio (a made-up
+    msvc_deps here: no downloads)."""
+
+    def setUp(self):
+        self.ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_compiler')['build'].__globals__
+        self.logged = []
+        self.deps = types.ModuleType('msvc_deps')
+        self.deps.Failed = type('Failed', (Exception,), {})
+        self.deps.log = print
+        self.deps.answer, self.deps.result, self.deps.removed = (True, {'license': 'https://x/license'}), 0, False
+        self.deps.agree = lambda: self.deps.answer
+        self.deps.remove = lambda: setattr(self.deps, 'removed', True)
+
+        def install(agreed):
+            self.deps.log('  deps\\llvm: LLVM 23.1.3, 326 files, 226 MB')
+            self.deps.log('    LLVM: 50% of 276 MB')
+            if isinstance(self.deps.result, Exception):
+                raise self.deps.result
+            return self.deps.result
+        self.deps.install = install
+        self.problems = []
+        self.ns.update(LINUX=False, MACOS=False, log=lambda msg='': self.logged.append(msg),
+                       windows_compiler_problem=lambda cc: self.problems.pop(0) if self.problems else None)
+        patcher = mock.patch.dict(sys.modules, {'msvc_deps': self.deps})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_check_only_says_so(self):
+        self.problems = ['No compiler (clang-cl.exe) was found.']
+        with self.assertRaisesRegex(self.ns['Failed'], 'No compiler'):
+            self.ns['check_tools'](fetch=False)   # (--check: the installer decides what to get)
+        self.assertIsNone(self.ns['check_tools'](fetch=False))   # a compiler that works: nothing to do
+
+    def test_downloaded(self):
+        self.problems = ['No compiler (clang-cl.exe) was found.']
+        import cc
+        with mock.patch.object(cc, 'WINSYSROOT', None):   # (this PC's own choice aside: no deps\msvc)
+            download = self.ns['check_tools']()
+        self.assertIsNotNone(download)
+        self.assertFalse(self.deps.removed)
+        self.assertTrue(any('about 570 MB' in m for m in self.logged))
+        download.start()
+        download.finish()
+        shown = '\n'.join(self.logged)
+        self.assertIn('deps\\llvm: LLVM 23.1.3', shown)
+        self.assertNotIn('50% of', shown)   # (progress only while it is waited for)
+        self.assertIs(self.deps.log, print)   # its own log again
+
+    def test_broken_deps_set_up_afresh(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('SSBU_CLANG', None)
+            self.problems = ['the test program does not run.']
+            with mock.patch.object(self.ns['CompilerDownload'], 'ask', classmethod(lambda cls, broken=False: broken)):
+                import cc
+                with mock.patch.object(cc, 'WINSYSROOT', 'C:\\x\\deps\\msvc'):
+                    self.assertIs(self.ns['check_tools'](), True)   # (asked with broken=True)
+
+    def test_declined_or_offline(self):
+        self.deps.answer = (False, {'license': 'https://x/license'})
+        with self.assertRaisesRegex(self.ns['Failed'], "Microsoft's license terms were not accepted"):
+            self.ns['CompilerDownload'].ask()
+
+        def offline():
+            raise self.deps.Failed("Microsoft's Visual Studio channel list could not be read: no network.")
+        self.deps.agree = offline
+        with self.assertRaisesRegex(self.ns['Failed'], 'Check the internet connection'):
+            self.ns['CompilerDownload'].ask()
+
+    def test_download_failed(self):
+        for result in (1, OSError('disk full')):
+            self.deps.result = result
+            download = self.ns['CompilerDownload'].ask()
+            download.start()
+            with self.assertRaisesRegex(self.ns['Failed'], 'could not be downloaded'):
+                download.finish()
+            self.assertIs(self.deps.log, print)
+
+    def test_ssbu_clang_is_not_replaced(self):
+        self.problems = ['SSBU_CLANG\'s compiler could not build a test program.']
+        with mock.patch.dict(os.environ, {'SSBU_CLANG': 'C:\\mine\\clang-cl.exe'}):
+            with self.assertRaisesRegex(self.ns['Failed'], 'could not build'):
+                self.ns['check_tools']()
+
+
+class MarkerTests(unittest.TestCase):
+    def test_python_version_markers(self):
+        marker_applies = BUILD['marker_applies']
+        here = sys.version_info[:2]
+        self.assertEqual(marker_applies('python_version < "3.14"'), here < (3, 14))
+        self.assertEqual(marker_applies(' python_version >= "3.14" '), here >= (3, 14))
+        self.assertTrue(marker_applies('python_version >= "3.10"'))
+        self.assertFalse(marker_applies('python_version < "3.0"'))
+        self.assertFalse(marker_applies('python_version >= "3.10" and python_version < "3.1"'))
+        self.assertTrue(marker_applies('platform_system == "Linux"'))   # (unknown clauses are taken as holding)
+
+
+class JobsTests(unittest.TestCase):
+    def test_by_installed_ram(self):
+        for gb, jobs in ((4, 4), (8, 4), (12, 4), (15.9, 4), (16, 8), (24, 8), (32, 16), (64, 16)):
+            self.assertEqual(jobs_for_ram(gb), jobs, gb)
+
+
+class RomfsCfgTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='build-game-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+        self.image = self.folder / 'romfs.bin'
+        self.image.write_bytes(b'image')
+        self.cfg = self.folder / 'romfs.cfg'
+
+    def test_plain(self):
+        self.assertFalse(romfs_cfg_ok(self.cfg))
+        self.cfg.write_text(f'{self.image}\n0\n')
+        self.assertTrue(romfs_cfg_ok(self.cfg))
+        self.image.unlink()
+        self.assertFalse(romfs_cfg_ok(self.cfg))
+
+    def test_layered(self):
+        layers = self.folder / 'romfs.layers'
+        layers.write_bytes(b'layers')
+        self.cfg.write_text(f'layered\n{layers}\n{self.image}\n{self.folder / "patch.bin"}\n')
+        self.assertFalse(romfs_cfg_ok(self.cfg))
+        (self.folder / 'patch.bin').write_bytes(b'patch')
+        self.assertTrue(romfs_cfg_ok(self.cfg))
+
+
+class RelocateCfgTests(unittest.TestCase):
+    """A folder moved, or copied from another PC (0.5.5's first day, BFDDE6B5/E21F9FFE): romfs.cfg names dump/modules'
+    files by the old full path; step 3 must not call the game data missing (and ask for the game files) when the files
+    are in this folder's dump/modules."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='build-game-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_relocate')['relocate_cfgs'].__globals__
+        self.logged = []
+        self.ns['log'] = lambda msg='': self.logged.append(msg)
+        self.modules = Path(self.temp.name) / 'new place' / 'dump' / 'modules'
+        (self.modules / 'base-0100').mkdir(parents=True)
+        (self.modules / 'romfs.layers').write_bytes(b'map')
+        (self.modules / 'base-0100' / 'romfs.bin').write_bytes(b'base')
+        (self.modules / 'romfs_update.bin').write_bytes(b'patch')
+        self.old = 'D:\\Super Smash Bros. Ultimate\\dump\\modules'
+        self.game = 'E:\\my game\\update.nsp'   # (a game file read in place: elsewhere, never guessed)
+        self.cfg = self.modules / 'romfs.cfg'
+
+    def write(self, *lines):
+        self.cfg.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    def test_moved_layered_cfg_points_here(self):
+        self.write('layered', f'{self.old}\\romfs.layers', f'{self.old}\\base-0100\\romfs.bin', f'{self.old}/romfs_update.bin')
+        self.assertFalse(self.ns['romfs_cfg_ok'](str(self.cfg)))
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), ['romfs.cfg'])
+        self.assertTrue(self.ns['romfs_cfg_ok'](str(self.cfg)))
+        lines = self.cfg.read_text(encoding='utf-8').split('\n')
+        self.assertEqual(lines[0], 'layered')
+        self.assertEqual(Path(lines[2]), self.modules / 'base-0100' / 'romfs.bin')
+        self.assertIn(self.old, (self.modules / 'romfs.cfg.before-move').read_text(encoding='utf-8'))
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), [])   # (once: then nothing to do)
+
+    def test_plain_cfg_keeps_its_offset(self):
+        self.write(f'{self.old}\\base-0100\\romfs.bin', '0')
+        self.ns['relocate_cfgs'](str(self.modules), env={})
+        lines = self.cfg.read_text(encoding='utf-8').split('\n')
+        self.assertEqual((Path(lines[0]), lines[1]), (self.modules / 'base-0100' / 'romfs.bin', '0'))
+
+    def test_game_files_elsewhere_are_not_guessed(self):
+        self.write('layered', f'{self.old}\\romfs.layers', self.game)
+        self.ns['relocate_cfgs'](str(self.modules), env={})
+        lines = self.cfg.read_text(encoding='utf-8').split('\n')
+        self.assertEqual(Path(lines[1]), self.modules / 'romfs.layers')
+        self.assertEqual(lines[2], self.game)
+        self.assertFalse(self.ns['romfs_cfg_ok'](str(self.cfg)))   # (still asks for the game files: they are needed)
+
+    def test_missing_here_too_is_left(self):
+        self.write(f'{self.old}\\gone.bin', '0')
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), [])
+        self.assertFalse((self.modules / 'romfs.cfg.before-move').exists())
+
+    def test_crypt_named_line_is_left(self):
+        old = f'{self.old}\\base-0100\\romfs.bin'
+        self.write(old, '0')
+        (self.modules / 'romfs.crypt').write_text(f'{old}\t0\t10\t0\t{"0" * 32}\t{"0" * 16}\n', encoding='utf-8')
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), [])
+        self.assertIn(self.old, self.cfg.read_text(encoding='utf-8'))
+
+    def test_not_utf8_is_left(self):
+        raw = f'{self.old}\\base-0100\\romfs.bin\n0\n'.encode('utf-8').replace(b'Ultimate', b'Ultim\xe0te')
+        self.cfg.write_bytes(raw)
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), [])
+        self.assertEqual(self.cfg.read_bytes(), raw)
+
+    def test_switch_off(self):
+        self.write(f'{self.old}\\base-0100\\romfs.bin', '0')
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={'SSBU_RELOCATE_CFG': '0'}), [])
+        self.assertIn(self.old, self.cfg.read_text(encoding='utf-8'))
+
+
+class ProgramHoldersTests(unittest.TestCase):
+    """0.5.5's first day: 10 update builds stopped on "The game is running from build\\ssbu.exe" hours after the last
+    match. A game process of this folder with no window, under the launcher's build (nobody to ask), is ended."""
+
+    plan = staticmethod(BUILD['program_holders_plan'])
+
+    def test_plans(self):
+        self.assertEqual(self.plan([], True, env={}), 'wait')
+        self.assertEqual(self.plan([(10, False)], True, env={}), 'end')
+        self.assertEqual(self.plan([(10, False), (11, True)], True, env={}), 'close')
+        self.assertEqual(self.plan([(10, False)], False, env={}), 'close')   # (a person at the terminal: theirs to close)
+        self.assertEqual(self.plan([(10, False)], True, env={'SSBU_END_HUNG_GAME': '0'}), 'close')
+
+    def test_no_process_of_another_path(self):
+        if os.name != 'nt':
+            self.skipTest('Windows')
+        self.assertEqual(BUILD['windows_game_processes'](str(ROOT / 'build' / 'no-such-program.exe')), [])
+        me = BUILD['windows_game_processes'](sys.executable)   # (this Python: found, by its own path)
+        self.assertIn(os.getpid(), [pid for pid, _shown in me])
+
+    def test_young_or_other_session_is_kept(self):
+        if os.name != 'nt':
+            self.skipTest('Windows')
+        # (this Python: younger than a very long min_age, so kept; with min_age 0 it is listed, kept only for a window)
+        me = dict(BUILD['windows_game_processes'](sys.executable, min_age=10 ** 9))
+        self.assertTrue(me[os.getpid()])
+        self.assertIn(os.getpid(), dict(BUILD['windows_game_processes'](sys.executable, min_age=0)))
+
+    def test_end_process_checks_the_path(self):
+        if os.name != 'nt':
+            self.skipTest('Windows')
+        # (a pid that runs another program is never ended: this Python, asked as some game's ssbu.exe)
+        self.assertFalse(BUILD['end_process'](os.getpid(), str(ROOT / 'build' / 'ssbu.exe')))
+
+    def test_free_program_names_the_process(self):
+        ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_free')['free_program'].__globals__
+        ended = []
+        ns.update(windows_game_processes=lambda path: [(4242, True)], in_use=lambda path: True, LINUX=False, MACOS=False, NO_INPUT=True,
+                  end_process=lambda pid, path: ended.append(pid), log=lambda msg='': None)
+        with self.assertRaises(ns['Failed']) as e:
+            ns['free_program']('x', 'build\\ssbu.exe', wait=0, recheck=0)
+        self.assertIn('process 4242', str(e.exception))
+        self.assertIn('close it, then run this again', str(e.exception))
+        self.assertEqual(ended, [])
+        state = {'held': True}
+        ns.update(windows_game_processes=lambda path: [(4243, False)], in_use=lambda path: state['held'],
+                  end_process=lambda pid, path: (ended.append(pid), state.update(held=False)))
+        ns['free_program']('x', 'build\\ssbu.exe', wait=0, recheck=0)
+        self.assertEqual(ended, [4243])
+
+    def test_only_the_launchers_build_ends(self):
+        # (no --no-input: a terminal, or any other caller without one - never ended, only named)
+        ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_free2')['free_program'].__globals__
+        ended = []
+        ns.update(windows_game_processes=lambda path: [(4244, False)], in_use=lambda path: True, LINUX=False, MACOS=False, NO_INPUT=False,
+                  can_ask=lambda: False, end_process=lambda pid, path: ended.append(pid), log=lambda msg='': None)
+        with self.assertRaises(ns['Failed']):
+            ns['free_program']('x', 'build\\ssbu.exe', wait=0, recheck=0)
+        self.assertEqual(ended, [])
+
+    def test_window_seen_at_the_second_look_is_kept(self):
+        ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_free3')['free_program'].__globals__
+        ended, looks = [], iter([[(4245, False)], [(4245, True)]])
+        ns.update(windows_game_processes=lambda path: next(looks), in_use=lambda path: True, LINUX=False, MACOS=False, NO_INPUT=True,
+                  end_process=lambda pid, path: ended.append(pid), log=lambda msg='': None)
+        with self.assertRaises(ns['Failed']):
+            ns['free_program']('x', 'build\\ssbu.exe', wait=0, recheck=0)
+        self.assertEqual(ended, [])
+
+
+class VersionFileTests(unittest.TestCase):
+    """version.txt, the game version the launcher window and the game's settings menu show."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='version-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.top = Path(self.temp.name)
+        self.logged = []
+        self.ns = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_version')['build'].__globals__
+        self.ns.update(ROOT=str(self.top), MODULES=str(self.top / 'dump' / 'modules'), EXEFS=str(self.top / 'dump' / 'exefs'),
+                       log=self.logged.append)
+        self.arc = types.ModuleType('arc')
+        self.arc.Arc = lambda cfg: types.SimpleNamespace(version=0x0D0005)   # (data.arc 13.0.5)
+        nso = types.ModuleType('nso')
+        nso.Module = lambda path: types.SimpleNamespace(build_id='ABCD')
+        patcher = mock.patch.dict(sys.modules, {'arc': self.arc, 'nso': nso})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_written_once(self):
+        self.ns['write_version']()
+        text = (self.top / 'version.txt').read_text()
+        self.assertEqual(text.splitlines()[0], '13.0.5')
+        self.assertTrue(text.endswith('main ABCD\ndata.arc 13.0.5\n'))
+        (self.top / 'version.txt').write_text('13.0.5 (mine)\n')
+        self.ns['write_version']()   # (a version.txt there is kept: reset_game_files removes it)
+        self.assertEqual((self.top / 'version.txt').read_text(), '13.0.5 (mine)\n')
+
+    def test_unreadable_does_not_stop_the_build(self):
+        def broken(cfg):
+            raise OSError('no game data')
+        self.arc.Arc = broken
+        self.ns['write_version']()
+        self.assertFalse((self.top / 'version.txt').exists())
+        self.assertIn('could not be read', self.logged[-1])
+
+
+if __name__ == '__main__':
+    unittest.main()

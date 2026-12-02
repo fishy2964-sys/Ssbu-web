@@ -1,0 +1,492 @@
+/* The online input delay of the game's own netcode, chosen by hand (the settings menu's Online >
+ * Input delay, config/online_delay.txt: "auto" or 0-25 frames). Idea from saad-script's
+ * ssbu-online-deluxe "latency slider" (AGPL-3.0); reimplemented here from its description, no
+ * code taken.
+ *
+ * FUN 0x71016cc940 sets a match's online delay: from the connection's quality it works out a
+ * number of frames, stores it at this+0x41 and caps it at 25 (0x19), the store at 0x71016ccab8
+ * that the mod's inline hook rewrites. Wrapped here: after the game's own call the byte holds the
+ * game's choice ("auto"); a number chosen by hand replaces it. The game reads it from there for
+ * the match, so a change counts from the next match set-up. Rollback netplay (SSBU_RB) has its own
+ * delay and does not use this one. */
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "host.h"
+#include "config_folder.h"
+#include "settings.h"
+#include "net_backend.h"
+#include "net_results.h"   /* (the lobby's count of matches played) */
+
+#define DELAY_MAX 25
+
+static volatile LONG last_auto = -1;   /* the game's own choice at the last set-up, for the menu */
+
+/* -1: auto (the game's), else 0..25 */
+int online_delay_setting(void) {
+    char line[32] = "";
+    if (!settings_line_read(config_path(CONFIG_ONLINE_DELAY), line, sizeof line) || !line[0]) return -1;
+    if (line[0] < '0' || line[0] > '9') return -1;
+    int v = atoi(line);
+    return v < 0 ? -1 : v > DELAY_MAX ? DELAY_MAX : v;
+}
+
+int online_delay_last_auto(void) { return (int)last_auto; }
+
+/* signature: 16 words, sha256 c50efee7642ad370 */
+HLE_WRAP(71016cc940) {
+    u64 self = c->x[0];
+    f_71016cc940_orig(c);
+    u8 game = ld8(self + 0x41);
+    InterlockedExchange(&last_auto, game);
+    int want = online_delay_setting();
+    if (want >= 0 && want != game) st8(self + 0x41, (u8)want);
+    /* (a line when the choice changes, not at every call) */
+    static int logged_game = -1, logged_want = -2;
+    static long calls;
+    calls++;
+    if (game != logged_game || want != logged_want) {
+        logged_game = game; logged_want = want;
+        if (want < 0) fprintf(stderr, "[net] online input delay: %u frame%s, the game's choice (auto; call %ld)\n", game, game == 1 ? "" : "s", calls);
+        else fprintf(stderr, "[net] online input delay: %d frame%s, the setting (the game chose %u; call %ld)\n", want, want == 1 ? "" : "s", game, calls);
+    }
+}
+
+/* Rollback's Online matches (hle_rb_core.c online_setup): every player is a local one on both games, its pads read
+ * from the controller of its number (rb_pad, by logic frame). The game's own netcode still ran beside it: the pad
+ * frame controller (main+0x52c50f0, the one the main loop main+0x135f570 asks each frame) stayed in its online mode
+ * (+0x8 = 1), whose handler main+0x17547f0 gives a logic frame only when every player of its mask (+0xd) has a pad in
+ * its queue (+0x308 + 0x48 * player), the queues this step fills from what the other game's step sends over Pia, with
+ * its own input delay (8). Under loss that lockstep stood still for seconds and ran in bursts (18 logic frames at a
+ * time, 60 ms one way and 1 % lost), rollback holding the other game meanwhile ("frame advantage ours -10"); its
+ * frame count (+0x14) climbed while it stood, and a Battle Arena match was cancelled ("INCONTRO ANNULLATO", the step's
+ * state 4 -> 6) after 20-36 s. And the fight read the other player's pads from that queue, not from rollback: a pad
+ * the two games' queues held differently (a rollback's load put a queue back, the game's own netcode had moved on)
+ * made the games apart with every rollback pad alike (Quickplay, 60 ms + 1 %: a desync at a KO, 6599).
+ * So while such a match is rollback's, the controller is put in the local mode a local melee uses (+0x8 = 0, handler
+ * main+0x1754650: each player's pad from its controller, +0x298 + 4 * player) and every player mapped to the
+ * controller of its number, as rollback reads it; put back as the match ends (its results run on the game's own
+ * set-up). The step itself still runs: the Pia session, the results and the next search need it.
+ * SSBU_RB_FC_LOCAL=0: left in the online mode, as before. */
+#define PAD_CTRL 0x71052C50F0ull
+/* (after: 0 before the step runs, 1 after it. The local mode and the mapping are in place only from the step's end to
+ * the next step's start - across the main loop's pad handler, which runs between main+0x16d5e50 and this step - and
+ * the step sees the game's own: with the players mapped here while the step ran, the step's pads and its checks told
+ * the other game's step a station's players were not its own, and a Quickplay match was cut short, code 2, a few
+ * frames after its state 4) */
+static int pads_switched;   /* (the controller put in its local mode for rollback's match now: online_pads_local) */
+/* (hle_rb_core.c's GO! line, #181) 1: the game's pad lockstep is switched off for rollback's Online match now */
+int online_pads_local_now(void) { return pads_switched; }
+static void online_pads_local(u64 self, int after) {
+    int rb_online_match_now(void);   /* (hle_rb_core.c: the players of rollback's Online match now, else 0) */
+    static int on = -1, switched;
+    static u64 fc_was;
+    static u32 map_was[8], mode_was;
+    if (on < 0) { const char *e = getenv("SSBU_RB_FC_LOCAL"); on = !(e && *e == '0'); }
+    if (!on) return;
+    u64 fc = ld64(PAD_CTRL);
+    int n = rb_online_match_now();
+    if (switched && fc == fc_was && fc) {   /* (the game's own, for the step - and for good once the match is over) */
+        st32(fc + 8, mode_was);
+        for (u32 i = 0; i < 8; i++) st32(fc + 0x298 + 4 * i, map_was[i]);
+    }
+    if (switched && (n <= 0 || fc != fc_was)) {
+        switched = 0; pads_switched = 0;
+        fprintf(stderr, "[net] rollback's Online match over: the game's pad lockstep back (online mode %u)\n", mode_was);
+        return;
+    }
+    if (!after || n <= 0 || !fc || ld8(self + 0x62) != 4) return;   /* (from the step's match state on, after the step) */
+    if (!switched) {
+        if (ld32(fc + 8) != 1) return;   /* (not the online mode: nothing to do) */
+        fc_was = fc; mode_was = ld32(fc + 8);
+        char m[120]; size_t k = 0;
+        for (u32 i = 0; i < 8; i++) { map_was[i] = ld32(fc + 0x298 + 4 * i); k += snprintf(m + k, sizeof m - k, " %d", (int)map_was[i]); }
+        switched = 1; pads_switched = 1;
+        fprintf(stderr, "[net] rollback's Online match: the game's pad lockstep off (online mode 1 -> local 0, mask %02x), "
+                        "players 1-%d on controllers 1-%d (were%s)\n", ld8(fc + 0xD), n, n, m);
+    }
+    st32(fc + 8, 0);
+    for (int i = 0; i < n && i < 8; i++) st32(fc + 0x298 + 4ull * i, (u32)i);
+}
+
+/* A sudden death's hold (hle_rb_core.c sd_hold_begin): the step's own end of its session, asked as the game asks it at
+ * a tie - kind 2 with code 0, from the Online melee scene's main+0x15693d0 - is not taken back but ended as the step's
+ * tail ends it (below), once per hold. */
+#define STEP_END 0x71016cced0ull   /* (the step's end of its session: (step, kind) - the scene's callback, state 6) */
+static int sd_ended;   /* (this hold's end done: no second one) */
+/* (SSBU_RB_OVER_LATE, below: the step moved to state 5 or 6 by the other game's end while rollback still plays the match
+ * here; kept out of the step for at most LATE_HOLD calls meanwhile, so it asks no end of its own before this fight's end) */
+#define LATE_HOLD 600
+static int late_moved;
+static long late_held;
+static u64 late_self;
+static int rb_sd_end_let(u64 self) {
+    int rb_sd_hold_now(void);
+    if (!rb_sd_hold_now()) { sd_ended = 0; return 0; }
+    return !sd_ended && ld8(self + 0x63) == 2 && ld16(self + 0x64) == 0;
+}
+
+/* The Online step's "over" (a match's end, not a cut short): a match played with the game's own netcode goes to the
+ * public lobby's count of matches played (net_results.c). It has no seed both games share, so its id is its players'
+ * virtual addresses and the mode, the same on every game of it (and for the same players' next match: the lobby takes
+ * reports of one id a minute apart as one match). A match rollback played was reported as its fight ended, with its
+ * seed (hle_rb_core.c online_report_match), and is not reported again here. */
+int net_recent_peers(u32 *out, int max, u32 within_ms);   /* (net.h) */
+u32 net_local_ip(void);
+static void online_match_over(void) {
+    int rb_online_match_reported(void);
+    if (rb_online_match_reported()) return;
+    u32 ips[9];
+    int n = net_recent_peers(ips, 8, 30000);
+    if (n <= 0) return;   /* (no other game heard: nothing to count) */
+    ips[n] = net_local_ip();
+    MatchPlayed m = {0};
+    m.mode = ld8(0x71052C51B0ull);   /* (the match block's melee mode: 14 Quickplay, 20 Battle Arena) */
+    m.id = results_match_id_addresses(ips, n + 1, m.mode);
+    m.players = n + 1;
+    m.seconds = (int)(ld32(0x71052c5184ull) / 60);   /* (the logic frame) */
+    {   /* (OpenSmash mastery points: what this game saw of it - hle_rb_core.c's reading of the fight, this game's player
+         * the human panel the game built as its own; nothing when that is not known) */
+        int rb_mastery_take(MatchMastery *out, int me);
+        rb_mastery_take(&m.mastery, -1);
+    }
+    results_match_played(&m);
+    fprintf(stderr, "[net] online step: the match goes to the lobby's count of matches played (%d players, the game's own netcode)\n", n + 1);
+}
+
+/* The game's online penalty (the "unsporting behaviour or disconnected ... temporarily banned" message): a list of
+ * records kept by its online manager, main+0x52c4c58 -> +8 -> +0xa8 (P below): 100 of {i64 network time, u8 kind} at
+ * P+0xd30, newest first. main+0x1705170 (P, kind, replace) drops the expired ones, then writes the record over the
+ * newest one (slot 0, replace 1) or over the last slot (P+0x1360, replace 0: a record added), and sorts the list. The
+ * ban's end, main+0x1705d60, weighs the list's kinds by the game's parameters and adds the minutes to the newest
+ * record's time; main+0x33470f0's popup kind 0x18 shows it. A record's kind is what main+0x16acd30 reads off the
+ * match's penalty evaluator (main+0x52c3940 -> its object: +0x1c 1 idle, +0x20 2, +0x24 3, ... +0x3c 9; main+0x158db70
+ * counts some of them each frame). Logged as they change (SSBU_NET_PENALTY_LOG=0: not). */
+#define PENALTY_MGR 0x71052C4C58ull
+#define PENALTY_EVAL 0x71052C3940ull
+static u64 penalty_obj(void) {
+    u64 g = ld64(PENALTY_MGR), x = g ? ld64(g + 8) : 0;
+    return x ? ld64(x + 0xa8) : 0;
+}
+static int penalty_session_state(void) {   /* (the online session's state; 2 while the game is in its gathering) */
+    u64 g = ld64(PENALTY_MGR), x = g ? ld64(g + 8) : 0, ss = x ? ld64(x + 0x88) : 0;
+    return ss ? (int)ld32(ss + 0x74) : -2;
+}
+static u64 penalty_match_k6;   /* (the time of the kind 6 record this online session added: penalty_settle replaces only it) */
+void online_penalty_watch(const char *where) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_NET_PENALTY_LOG"); on = !(e && *e == '0'); }
+    int st = penalty_session_state();
+    {   /* (the session state the match's end checks before it settles the record: main+0x16acbe0 needs 2) */
+        static int st_was = -1;
+        if (on && st != st_was) fprintf(stderr, "[net] penalty: the online session's state %d (was %d; %s)\n", st, st_was, where);
+        st_was = st;
+    }
+    u64 p = penalty_obj();
+    if (!p) return;
+    static u64 last_p, t0_was;
+    static u8 k0_was;
+    static long calls;
+    u64 t0 = ld64(p + 0xd30);
+    u8 k0 = ld8(p + 0xd38);
+    int changed = p != last_p || t0 != t0_was || k0 != k0_was;
+    if (changed && k0 == 6 && t0 && t0 != t0_was && st == 2) penalty_match_k6 = t0;   /* (a match's start: its provisional record) */
+    t0_was = t0; k0_was = k0; last_p = p;
+    if (!on || (!changed && ++calls % 30)) return;
+    static int n_was = -1;
+    static u64 newest_was;
+    int n = 0, by[16] = {0};
+    u64 newest = 0;
+    u8 newest_k = 0;
+    for (int i = 0; i < 100; i++) {
+        u64 rt = ld64(p + 0xd30 + 16ull * i);
+        u8 rk = ld8(p + 0xd38 + 16ull * i);
+        if (!rt || !rk) continue;
+        n++; by[rk & 15]++;
+        if (rt >= newest) { newest = rt; newest_k = rk; }
+    }
+    if (changed || n != n_was || newest != newest_was) {
+        char s[160]; size_t m = 0;
+        s[0] = 0;
+        for (int i = 1; i < 16 && m < sizeof s; i++) if (by[i]) m += (size_t)snprintf(s + m, sizeof s - m, " kind %d x%d", i, by[i]);
+        fprintf(stderr, "[net] penalty: %d records in the list%s; newest kind %u at %llu (%s)\n", n, s, newest_k,
+                (unsigned long long)newest, where);
+        n_was = n; newest_was = newest;
+    }
+}
+/* A match's penalty record, settled at its end (rollback's Online match). At a match's start the game adds a
+ * provisional record of kind 6 - the "disconnected" one; at the match's end the results flow's main+0x16acbe0 writes
+ * over it what the evaluator says, main+0x16acd30 (0: a clean match, no record), but only while the online session's
+ * state is 2. Rollback asks the step's "over" at the fight's end (below); the step's state 6 then leaves the gathering,
+ * the session's state drops to 0, and on a slow link that came before the results flow got there: the kind 6 record
+ * stayed, one for every clean match, and after a few the game banned the player for "disconnecting" (v0.4.1, 3-player
+ * Quickplay; r1 2026-11-18: 4293 hashes 0 DIFFERENT, the record left). So it is settled here as main+0x16acbe0 settles
+ * it, when "over" is asked - only the kind 6 record this session added, still the newest (no other one written over),
+ * and not on a game cut off from the others in the fight (hle_rb_core.c net_all_gone: its record stays, as the game
+ * keeps it for the one who dropped). The results flow's own settling, if it still runs, writes the same.
+ * SSBU_RB_PENALTY_SETTLE=0: not (as before). */
+#define PENALTY_ADD  0x7101705170ull   /* (P, kind, replace the newest) */
+#define PENALTY_KIND 0x71016acd30ull   /* (): the evaluator's kind, 0 a clean match */
+static void penalty_settle(Cpu *c) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_RB_PENALTY_SETTLE"); on = !(e && *e == '0'); }
+    online_penalty_watch("the match's end");
+    u64 p = penalty_obj(), k6 = penalty_match_k6;
+    penalty_match_k6 = 0;
+    if (!on || !p) return;
+    int rb_online_self_cut(void);
+    u64 e = ld64(PENALTY_EVAL), o = e ? ld64(e) : 0;
+    u64 t0 = ld64(p + 0xd30);
+    u8 k0 = ld8(p + 0xd38);
+    int st = penalty_session_state();
+    if (!k6 || k0 != 6 || t0 != k6 || !o || rb_online_self_cut()) {
+        fprintf(stderr, "[net] penalty: the match's record left as it is (newest kind %u at %llu, this match's kind 6 at %llu%s%s; "
+                        "the session's state %d)\n", k0, (unsigned long long)t0, (unsigned long long)k6, o ? "" : ", no evaluator",
+                rb_online_self_cut() ? ", this game cut off in the fight" : "", st);
+        return;
+    }
+    Cpu keep = *c;
+    rt_call(c, PENALTY_KIND);
+    u32 kind = (u32)(c->x[0] & 0xff);
+    *c = keep;
+    c->x[0] = p; c->x[1] = kind; c->x[2] = 1;
+    rt_call(c, PENALTY_ADD);
+    u32 ok = (u32)(c->x[0] & 1);
+    *c = keep;
+    fprintf(stderr, "[net] penalty: the match's record %s at its end: kind %u%s (the session's state %d)\n", ok ? "settled" : "NOT settled",
+            kind, kind ? "" : " (clean: the provisional record dropped)", st);
+    online_penalty_watch("settled");
+}
+static void penalty_eval_log(const char *where) {
+    u64 e = ld64(PENALTY_EVAL), o = e ? ld64(e) : 0;
+    if (!o) return;
+    fprintf(stderr, "[net] penalty evaluator (%s): flags %03llx, +0x18 %u; idle %u, +0x20 %u, +0x24 %u, +0x28 %u, +0x2c %u, +0x30 %u, "
+                    "+0x34 %u, +0x38 %u, +0x3c %u; players %02x\n", where, (unsigned long long)(ld64(o) & 0x3ff), ld32(o + 0x18),
+            ld32(o + 0x1c), ld32(o + 0x20), ld32(o + 0x24), ld32(o + 0x28), ld32(o + 0x2c), ld32(o + 0x30), ld32(o + 0x34),
+            ld32(o + 0x38), ld32(o + 0x3c), ld8(o + 0xc));
+}
+
+/* FUN 0x71016d7730: the per-frame step of the same object (a state machine at this+0x62, 0..5;
+ * it calls 0x71016cc940 itself in one state) that reads the delay at this+0x41 to decide how far
+ * the local inputs run ahead of the remote ones. With our servers the setter was never seen to
+ * run, so a number chosen by hand is also applied here before every step, and the game's value
+ * and state are logged when they change (SSBU_NET_DELAY_LOG=1: every 600 calls too). */
+/* signature: 16 words, sha256 7e149cf38a92e47e */
+HLE_WRAP(71016d7730) {
+    u64 self = c->x[0];
+    static int logged_state = -1, logged_delay = -1, verbose = -1;
+    static long calls;
+    if (verbose < 0) { const char *v = getenv("SSBU_NET_DELAY_LOG"); verbose = v && v[0] == '1'; }
+    u8 state = ld8(self + 0x62), game = ld8(self + 0x41);
+    int want = online_delay_setting();
+    if (want >= 0 && want != game) st8(self + 0x41, (u8)want);
+    calls++;
+    if (state != logged_state || game != logged_delay || (verbose && calls % 600 == 0)) {
+        logged_state = state; logged_delay = game;
+        fprintf(stderr, "[net] online step: state %u, delay %u (base %u, flag %u), setting %d, call %ld; relay role %u (mode %u, flag %u), "
+                        "station %u, result %u, end %u/%u\n",
+                state, game, ld8(self + 0x43), ld8(self + 0x3C), want, calls, ld8(self), ld8(0x71052C51B0ull), ld8(0x71052C51B6ull),
+                ld8(self + 1), ld8(self + 0x5E), ld8(self + 0x63), ld16(self + 0x64));
+        if (state >= 5) penalty_eval_log(state == 5 ? "state 5" : "state 6");
+    }
+    online_pads_local(self, 0);
+    online_penalty_watch("online step");
+    {   /* (rollback's Online match: the step's own ends of the match. Its end asked is +0x63 - 1 over, main+0x16d5e50 when
+         * main+0x16acd30 says so; 2 cut short, main+0x16ce7c0 - counted down at +0x66 to state 6, the step moving on to
+         * state 5 at once. Those come from the game's own netcode, each game on its own and at its own logic frame, not
+         * from the fight: a Quickplay match ended on one game at its logic frame 3065 and went on to 3466 on the other,
+         * the games apart from there (the desync of a Quickplay match at 6599 before, too); the step's check that the
+         * stations' games agree (main+0x16cf1d0, +0x5f: with rollback a frame runs first on a guessed pad) cut one short
+         * at its logic frame 37, and the game left the gathering. So the step is not run while rollback plays the match
+         * (below), and what main+0x16d5e50 asks meanwhile is taken back. Once the fight is over - the same logic frame on
+         * both games - the step runs again with "over" asked, the game's own end of a match: its state 5, then 6.
+         * "Over" asked, 30 frames on main+0x16cced0 calls the step's +0x68 (main+0x156b860 -> the Online melee scene's
+         * main+0x15695a0: its +0x53, the "match over" main+0x156a570 waits for) and the step goes to state 6; the results
+         * follow, result mode on 118-137 frames after the fight, and the games pass them (Quickplay and Battle Arena, EOS
+         * relay forced, 60 ms + 1 % loss). Run through the fight instead (SSBU_RB_STEP_RUN=1), the step ends rollback's
+         * fight at its first frame. SSBU_RB_OVER_AFTER=<frames>: asked that many frames after the fight.)
+         * SSBU_RB_STEP_END=1: left as the game does it.) */
+        int rb_online_match_now(void);
+        static int keep = -1, played, after = -1, since;
+        static u64 played_self;
+        if (after < 0) { const char *e = getenv("SSBU_RB_OVER_AFTER"); after = e && *e ? atoi(e) : 0; }
+        static long undone;
+        if (keep < 0) { const char *e = getenv("SSBU_RB_STEP_END"); keep = e && *e == '1'; }
+        u8 asked = ld8(self + 0x63);
+        {   /* (the sudden death's new session, states 1-3, before the step's match state: the game's check answers "over"
+             * again there at once - the first fight's result - and asks it, kind 1, in 30 frames: latch 1 at state 1 in a
+             * pair whose states 1-3 took a few calls (wF1). Taken back, the latch with it, as at state 4 below: with more
+             * calls in states 1-3 (a slow link) the new session would end there, the sudden death never played. The latch
+             * stays set: cleared, the step would ask the game again at every call, main+0x16b9520 with it) */
+            int rb_sd_hold_now(void);
+            u8 st = ld8(self + 0x62);
+            if (!keep && sd_ended && rb_sd_hold_now() && rb_online_match_now() > 0 && st >= 1 && st <= 3 && asked == 1) {
+                static long sd_undone;
+                if (++sd_undone <= 5)
+                    fprintf(stderr, "[net] rollback's Online match, a sudden death's hold: the game's own \"over\" in the new session taken back "
+                                    "(state %u, latch %u; %ld so far)\n", st, ld8(self + 0x5E), sd_undone);
+                st8(self + 0x63, 0); st16(self + 0x64, 0); st16(self + 0x66, 0);
+                asked = 0;
+            }
+        }
+        {   /* (SSBU_RB_OVER_LATE: the other game's end moved this step on while rollback plays the match here) */
+            static int late_on = -1;
+            if (late_on < 0) { const char *e = getenv("SSBU_RB_OVER_LATE"); late_on = !(e && *e == '0'); }
+            u8 st = ld8(self + 0x62);
+            if (late_on && !keep && played && self == played_self && rb_online_match_now() > 0 && (st == 5 || st == 6) && !asked && !late_moved) {
+                late_moved = 1; late_held = 0; late_self = self;
+                fprintf(stderr, "[net] online step: moved to state %u by the other game's end while rollback's fight runs here (logic frame %u): "
+                                "left out to this fight's end, then \"over\" asked\n", st, ld32(0x71052c5184ull));
+            }
+        }
+        if (!keep && rb_online_match_now() > 0 && ld8(self + 0x62) == 4 && rb_sd_end_let(self)) {
+            /* (the step stays left out; its count down to the end, and the end itself, as its tail does them: +0x66
+             * down by one a call, main+0x16cced0 when it reaches 0. The step's state 6 then runs on the next call.) */
+            u16 left = ld16(self + 0x66);
+            if (left > 1) st16(self + 0x66, (u16)(left - 1));
+            else if (left == 1) {
+                st16(self + 0x66, 0);
+                sd_ended = 1;
+                /* (+0x5e: the step's latch of the game's own "the match is over" - main+0x16d5e50 asks main+0x16acd30 while it
+                 * is 0 and keeps the answer there. At TIME! of a tie the game sometimes answers "over" before the sudden death
+                 * is set up (kind 1 asked at the fight's last logic frame, taken back above, the latch left at 1): the
+                 * session then ended with that latch set, the scene took the match as over - no new session, the game left
+                 * the gathering, the pad frame controller stayed in its online mode, both games stalled 10 s and split
+                 * (wsdB2, sdB1 2026-11-17; every passing tie had 0 there). The sudden death is the match going on: cleared.
+                 * SSBU_RB_SD_KEEP_LATCH=1: left set, as before) */
+                const char *keep_latch = getenv("SSBU_RB_SD_KEEP_LATCH");
+                if (ld8(self + 0x5E) && !(keep_latch && *keep_latch == '1')) {
+                    fprintf(stderr, "[net] rollback's Online match, a sudden death's hold: the step's \"match over\" latch (+0x5e = %u) cleared\n",
+                            ld8(self + 0x5E));
+                    st8(self + 0x5E, 0);
+                }
+                fprintf(stderr, "[net] rollback's Online match, a sudden death's hold: the step's session ended as the game ends it (kind %u, code %u; "
+                                "logic frame %u)\n", asked, ld16(self + 0x64), ld32(0x71052c5184ull));
+                static Cpu keep_c;
+                keep_c = *c;
+                c->x[0] = self; c->x[1] = asked;
+                rt_call(c, STEP_END);
+                *c = keep_c;
+                online_pads_local(self, 1);
+                return;
+            }
+        } else if (!keep && rb_online_match_now() > 0 && ld8(self + 0x62) == 4) {
+            played = 1; played_self = self; since = 0; late_moved = 0;
+            if (asked) {
+                if (++undone <= 5 || undone % 600 == 0)
+                    fprintf(stderr, "[net] rollback's Online match: the game's own end of the match taken back (kind %u: %s, code %u%s; logic frame %u; %ld so far)\n",
+                            asked, asked == 1 ? "over" : "cut short", ld16(self + 0x64), ld8(self + 0x5F) & 1 ? ", stations apart" : "",
+                            ld32(0x71052c5184ull), undone);
+                if (asked == 2) { st8(self + 0x5F, ld8(self + 0x5F) & ~1); st8(self + 0x3B, 0); }
+                st8(self + 0x63, 0); st16(self + 0x64, 0); st16(self + 0x66, 0);
+            }
+        } else if (played && rb_online_match_now() <= 0 && self == played_self && ld8(self + 0x62) == 4 && asked != 1 && ++since < after) {
+            /* (meanwhile a cut short - the step's checks on what it did not run - is taken back too) */
+            if (asked == 2) {
+                fprintf(stderr, "[net] online step: a cut short taken back after rollback's fight (code %u, %d frames after)\n", ld16(self + 0x64), since);
+                st8(self + 0x5F, ld8(self + 0x5F) & ~1); st8(self + 0x3B, 0); st8(self + 0x63, 0); st16(self + 0x64, 0); st16(self + 0x66, 0);
+            }
+        } else if (played && rb_online_match_now() <= 0) {
+            /* (the other game's end first: with rollback the two games end the fight at the same logic frame but not at
+             * the same moment, and the game that ends first asks its "over" at once - its state 5 tells the other game,
+             * whose step the game's own netcode then moves to state 6 with no end asked while that game still plays the
+             * fight's last frames (the "they left" LEFT and "state 6, end 0/0" together in the logs). At its fight's end
+             * the step was no longer at 4, "over" was not asked, and the game's state 6 asked its own end some 30 frames
+             * on: kind 2 "cut short", code 1 - the match a disconnection on that game, no results of its own, the
+             * provisional penalty record kept (14 of 195 rollback Online matches in the players' logs, 26-30/11). So a
+             * step moved to 5 or 6 by the other game while rollback played the match gets the same "over" at the fight's
+             * end. The other game's end can also come right AFTER this fight is over and before the step's next call: the
+             * step is then found at 5 or 6 here with no end asked (asked 0, "end 0/0") and never seen moved while the fight
+             * ran (late_moved 0) - the same "cut short, code 1" otherwise (seen in a 0.5.4 / 0.5.5 pair, 01/12). This
+             * game's step is left out through the fight and asks its own end only at state 4 (this branch), so at that
+             * moment a step at 5 or 6 with nothing asked was moved by the other game's end: the same "over".
+             * SSBU_RB_OVER_LATE=0: as 0.5.4, both) */
+            static int late_on = -1;
+            if (late_on < 0) { const char *e = getenv("SSBU_RB_OVER_LATE"); late_on = !(e && *e == '0'); }
+            u8 st_now = ld8(self + 0x62);
+            int moved_at_end = !late_moved && asked == 0;
+            if (late_on && self == played_self && (st_now == 5 || st_now == 6) && ((late_moved && asked != 1) || moved_at_end)) {
+                fprintf(stderr, "[net] online step: rollback's fight is over, the step moved on by the other game's end%s (state %u, end %u/%u): "
+                                "the game's own \"over\" asked as at state 4 (logic frame %u)\n", moved_at_end ? " just after it" : "",
+                        st_now, asked, ld16(self + 0x64), ld32(0x71052c5184ull));
+                st8(self + 0x5F, ld8(self + 0x5F) & ~1); st16(self + 0x64, 0); st16(self + 0x66, 0x1E); st8(self + 0x63, 1);
+                asked = 1;
+                penalty_settle(c);
+            } else if (self == played_self && ld8(self + 0x62) == 4) {
+                if (asked != 1) { st8(self + 0x5F, ld8(self + 0x5F) & ~1); st16(self + 0x64, 0); st16(self + 0x66, 0x1E); st8(self + 0x63, 1); }
+                fprintf(stderr, "[net] online step: rollback's fight is over: the game's own \"over\" asked (was %u; logic frame %u)\n", asked, ld32(0x71052c5184ull));
+                penalty_settle(c);
+            }
+            played = 0; late_moved = 0;
+        }
+    }
+    {   /* (the match's end asked: +0x63 the kind - 1 the game over, as from main+0x16d5e50; 2 cut short, main+0x16ce7c0 -
+         * +0x64 its code, +0x66 the frames left before the step ends it, state 6. Said once each time it is set) */
+        static u8 end_was;
+        u8 end = ld8(self + 0x63);
+        if (end != end_was) {
+            end_was = end;
+            if (end == 1) online_match_over();
+            if (end) penalty_eval_log(end == 1 ? "the match over" : "the match cut short");
+            if (end) fprintf(stderr, "[net] online step: the match's end asked (kind %u: %s, code %u, in %u frames; state %u, logic frame %u; "
+                             "relay role %u, heard %u, quiet check %u/%u, last heard %llu, stations apart %u)\n",
+                             end, end == 1 ? "over" : end == 2 ? "cut short" : "?", ld16(self + 0x64), ld16(self + 0x66), state, ld32(0x71052c5184ull),
+                             ld8(self), ld16(self + 2), ld8(self + 0x3E), ld8(self + 0x3F), (unsigned long long)ld64(self + 0x98), ld8(self + 0x5F));
+        }
+        static long heard_log;
+        if (verbose && ++heard_log % 600 == 0)
+            fprintf(stderr, "[net] online step: relay role %u, heard %u, quiet check %u/%u, last heard %llu, keep-alive sent %llu\n", ld8(self), ld16(self + 2),
+                    ld8(self + 0x3E), ld8(self + 0x3F), (unsigned long long)ld64(self + 0x98), (unsigned long long)ld64(self + 0x80));
+    }
+    {   /* (rollback's Online match: the 31 s quiet check, main+0x16cf320 -> main+0x16cf7c4: +0x98 not renewed for 31 s
+         * and +0x3e armed: the match cut short, code 2, on both games - "INCONTRO ANNULLATO" - at logic frame 1700 of a
+         * Battle Arena match, every time. +0x98 is renewed by main+0x16d5e50 (main+0x16d75dc) each time a lockstep frame
+         * has every station's pads, on a game whose +0x0 is 0; with the step left out (below) no station sends its pads,
+         * so it is never renewed. +0x0 is not the arena's host: it is a relay role (a station that plays no pads of its
+         * own and passes the others' on, main+0x16cf3e0, its keep-alive once a second, main+0x16d8c48), set when the
+         * object is made (main+0x16d5b10 from main+0x134c09c) from the game's mode, main+0x52c51b0 (20 Battle Arena, 14
+         * Quickplay: 0 on both games, as it should) and main+0x52c51b6; the gathering's owner and host in the NEX store
+         * are the arena's maker, as the game expects. While
+         * rollback plays the fight its link hears the other game every frame and says when it is gone (net_gone_check),
+         * so the check is marked as already said (+0x3f), through the results to the step's own end (state 5 or 6:
+         * "over" is asked in the results, above), and put back then. SSBU_RB_QUIET_CHECK=1: left on.) */
+        int rb_online_match_now(void);
+        static int keep = -1, marked;
+        static u64 marked_self;
+        static u8 was;
+        if (keep < 0) { const char *e = getenv("SSBU_RB_QUIET_CHECK"); keep = e && *e == '1'; }
+        int now = rb_online_match_now() > 0;
+        if (marked && (state > 4 || self != marked_self || (state < 4 && !now))) {   /* (kept through the results: "over" is asked there, below the fight) */
+            if (self == marked_self) st8(self + 0x3F, was);
+            marked = 0;
+            fprintf(stderr, "[net] online step: the game's quiet check back (state %u)\n", state);
+        }
+        if (!keep && now && !ld8(self) && ld8(self + 0x63) == 0 && (state == 4 || (marked && state < 4))) {
+            if (!marked) {
+                was = ld8(self + 0x3F); marked = 1; marked_self = self;
+                fprintf(stderr, "[net] rollback's Online match: the game's 31 s quiet check off (armed %u, relay role %u)\n", ld8(self + 0x3E), ld8(self));
+            }
+            if (!ld8(self + 0x3F)) st8(self + 0x3F, 1);
+        }
+    }
+    {   /* (rollback's Online match, from the step's match state on to the fight's end: the step itself is not run. It is
+         * the game's own lockstep - each frame its station's pads to the other's step, their checks, its own ends of
+         * the match - and with the pads rollback's (above) the fight needs none of it, while each of its decisions,
+         * taken on each game apart, could stop one game's fight and not the other's. What it asked meanwhile (taken back
+         * above) and the results run on it once the fight is over. The Pia session and the NEX connection live on
+         * their own. SSBU_RB_STEP_RUN=1: the step runs all the same.) */
+        int rb_online_match_now(void);
+        static int run = -1;
+        static long skipped;
+        if (run < 0) { const char *e = getenv("SSBU_RB_STEP_RUN"); run = e && *e == '1'; }
+        if (!run && rb_online_match_now() > 0 && (ld8(self + 0x62) == 4 || (late_moved && self == late_self && late_held++ < LATE_HOLD))) {
+            if (!skipped++) fprintf(stderr, "[net] rollback's Online match: the game's own step left out while rollback plays the match (logic frame %u)\n",
+                                    ld32(0x71052c5184ull));
+            online_pads_local(self, 1);
+            return;
+        }
+        if (skipped) { fprintf(stderr, "[net] online step: run again (left out %ld times; state %u)\n", skipped, ld8(self + 0x62)); skipped = 0; }
+    }
+    f_71016d7730_orig(c);
+    online_pads_local(self, 1);
+}

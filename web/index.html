@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenSmash — WebAssembly port harness</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 2rem 1.25rem 4rem; background: #14161a; color: #d8dde6;
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 60rem; margin: 0 auto; }
+  h1 { font-size: 1.5rem; margin: 0 0 .25rem; letter-spacing: -.01em; }
+  h2 { font-size: .95rem; text-transform: uppercase; letter-spacing: .08em; color: #8b98ab; margin: 2.5rem 0 .75rem; }
+  .sub { color: #8b98ab; margin: 0 0 1.5rem; }
+  .sub code { color: #b9c4d4; }
+  .panel { background: #1b1f26; border: 1px solid #262c36; border-radius: 10px; overflow: hidden; }
+  .bar { display: flex; gap: .6rem; align-items: center; padding: .7rem .9rem; border-bottom: 1px solid #262c36; flex-wrap: wrap; }
+  button {
+    font: inherit; font-weight: 600; color: #0d1117; background: #6ee7a8; border: 0;
+    border-radius: 7px; padding: .45rem 1rem; cursor: pointer;
+  }
+  button:disabled { background: #3a4658; color: #8b98ab; cursor: default; }
+  button.ghost { background: transparent; color: #b9c4d4; border: 1px solid #39434f; font-weight: 500; }
+  .verdict { margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .verdict.pass { color: #6ee7a8; } .verdict.fail { color: #ff8f8f; } .verdict.idle { color: #8b98ab; }
+  pre {
+    margin: 0; padding: .9rem; min-height: 9rem; max-height: 24rem; overflow: auto;
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap;
+    color: #c7d2e0;
+  }
+  pre .err { color: #ff8f8f; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .5rem .9rem; border-bottom: 1px solid #23282f; vertical-align: top; }
+  th { color: #8b98ab; font-weight: 500; width: 15rem; }
+  tr:last-child th, tr:last-child td { border-bottom: 0; }
+  td { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+  td.no { color: #ffb4a1; } td.yes { color: #9fe6b8; } td.maybe { color: #f2d59b; }
+  .note { color: #7d8a9c; font-size: 13px; margin: .6rem 0 0; }
+  a { color: #8ec9ff; }
+</style>
+</head>
+<body>
+<main>
+  <h1>OpenSmash — WebAssembly port harness</h1>
+  <p class="sub">
+    Phase 2 of <code>docs/WEB_PORT_PLAN.md</code>: the recompilation contract compiled to wasm and checked
+    against its definitions. No game data is involved. The port itself is not playable yet.
+  </p>
+
+  <h2>The recompilation contract, inside this engine</h2>
+  <div class="panel">
+    <div class="bar">
+      <button id="run">Run the check</button>
+      <button id="clear" class="ghost">Clear</button>
+      <span id="verdict" class="verdict idle">not run</span>
+    </div>
+    <pre id="log">Press “Run the check”. It runs recomp.h’s helpers and memory model in this browser’s
+WebAssembly engine: the frsqrte estimate against the manual’s loop, CRC-32 and CRC-32C
+against their check values and the bitwise definition, the 128-bit ld/st/cas helpers, the
+saturating float→int conversions, and Arm’s NaN rules.</pre>
+  </div>
+  <p class="note" id="build">…</p>
+
+  <h2>What this browser offers the port</h2>
+  <div class="panel">
+    <table id="caps">
+      <tr><th>capacity</th><td>probing…</td></tr>
+    </table>
+  </div>
+  <p class="note">
+    Memory64 is probed from a hand-assembled module, not from the JS constructor: this engine
+    accepts the binary format and ignores <code>index:'i64'</code> on <code>WebAssembly.Memory</code>
+    (docs/WEB_PORT_PLAN.md §4 B). Isolation needs the page served by <code>web/serve.py</code>;
+    a plain static server leaves <code>SharedArrayBuffer</code> out.
+  </p>
+</main>
+<script src="build/recomp_check.js" defer></script>
+<script src="src/main.js" defer></script>
+</body>
+</html>
